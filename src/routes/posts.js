@@ -2,6 +2,7 @@ const express = require('express');
 const Joi = require('joi');
 const { prisma } = require('../config');
 const validate = require('../middleware/validate');
+const { authenticate } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -9,7 +10,6 @@ const createPostSchema = Joi.object({
   title: Joi.string().required(),
   content: Joi.string().allow('', null).optional(),
   published: Joi.boolean().optional(),
-  authorId: Joi.number().integer().required(),
   tags: Joi.array().items(Joi.string()).optional(),
 });
 
@@ -29,20 +29,9 @@ router.get('/', async (req, res, next) => {
     const skip = (page - 1) * limit;
 
     const where = {};
-
-    if (search) {
-      where.title = {
-        contains: search, 
-      };
-    }
-
-    if (published !== undefined) {
-      where.published = published === 'true';
-    }
-
-    if (authorId !== undefined && !isNaN(parseInt(authorId))) {
-      where.authorId = parseInt(authorId);
-    }
+    if (search) where.title = { contains: search };
+    if (published !== undefined) where.published = published === 'true';
+    if (authorId !== undefined && !isNaN(parseInt(authorId))) where.authorId = parseInt(authorId);
 
     const [posts, total] = await Promise.all([
       prisma.post.findMany({
@@ -51,7 +40,7 @@ router.get('/', async (req, res, next) => {
         take: limit,
         orderBy: { createdAt: 'desc' },
         include: {
-          author: true,
+          author: { select: { id: true, name: true, email: true, role: true } },
           tags: true,
         },
       }),
@@ -60,12 +49,7 @@ router.get('/', async (req, res, next) => {
 
     res.json({
       data: posts,
-      meta: {
-        total,
-        page,
-        limit,
-        pages: Math.ceil(total / limit),
-      },
+      meta: { total, page, limit, pages: Math.ceil(total / limit) },
     });
   } catch (err) {
     next(err);
@@ -81,15 +65,12 @@ router.get('/:id', async (req, res, next) => {
     const post = await prisma.post.findUnique({
       where: { id },
       include: {
-        author: true,
+        author: { select: { id: true, name: true, email: true, role: true } },
         tags: true,
       },
     });
 
-    if (!post) {
-      return res.status(404).json({ error: 'Пост не найден' });
-    }
-
+    if (!post) return res.status(404).json({ error: 'Пост не найден' });
     res.json(post);
   } catch (err) {
     next(err);
@@ -97,15 +78,15 @@ router.get('/:id', async (req, res, next) => {
 });
 
 // POST 
-router.post('/', validate(createPostSchema), async (req, res, next) => {
+router.post('/', authenticate, validate(createPostSchema), async (req, res, next) => {
   try {
-    const { title, content, published, authorId, tags } = req.body;
+    const { title, content, published, tags } = req.body;
 
     const postData = {
       title,
       content,
       published,
-      authorId,
+      authorId: req.user.id, 
     };
 
     if (tags && tags.length > 0) {
@@ -120,7 +101,7 @@ router.post('/', validate(createPostSchema), async (req, res, next) => {
     const post = await prisma.post.create({
       data: postData,
       include: {
-        author: true,
+        author: { select: { id: true, name: true, email: true, role: true } },
         tags: true,
       },
     });
@@ -131,18 +112,25 @@ router.post('/', validate(createPostSchema), async (req, res, next) => {
   }
 });
 
-// PATCH 
-router.patch('/:id', validate(updatePostSchema), async (req, res, next) => {
+// PATCH
+router.patch('/:id', authenticate, validate(updatePostSchema), async (req, res, next) => {
   try {
     const id = parseInt(req.params.id);
     if (isNaN(id)) return res.status(400).json({ error: 'Некорректный ID' });
+
+    const existingPost = await prisma.post.findUnique({ where: { id } });
+    if (!existingPost) return res.status(404).json({ error: 'Пост не найден' });
+
+    if (req.user.role === 'USER' && existingPost.authorId !== req.user.id) {
+      return res.status(403).json({ error: 'Вы можете редактировать только свои посты' });
+    }
 
     const { title, content, published, tags } = req.body;
     const updateData = { title, content, published };
 
     if (tags !== undefined) {
       updateData.tags = {
-        set: [], 
+        set: [],
         connectOrCreate: tags.map((tagName) => ({
           where: { name: tagName },
           create: { name: tagName },
@@ -154,7 +142,7 @@ router.patch('/:id', validate(updatePostSchema), async (req, res, next) => {
       where: { id },
       data: updateData,
       include: {
-        author: true,
+        author: { select: { id: true, name: true, email: true, role: true } },
         tags: true,
       },
     });
@@ -166,15 +154,19 @@ router.patch('/:id', validate(updatePostSchema), async (req, res, next) => {
 });
 
 // DELETE 
-router.delete('/:id', async (req, res, next) => {
+router.delete('/:id', authenticate, async (req, res, next) => {
   try {
     const id = parseInt(req.params.id);
     if (isNaN(id)) return res.status(400).json({ error: 'Некорректный ID' });
 
-    await prisma.post.delete({
-      where: { id },
-    });
+    const existingPost = await prisma.post.findUnique({ where: { id } });
+    if (!existingPost) return res.status(404).json({ error: 'Пост не найден' });
 
+    if (req.user.role === 'USER' && existingPost.authorId !== req.user.id) {
+      return res.status(403).json({ error: 'Вы можете удалять только свои посты' });
+    }
+
+    await prisma.post.delete({ where: { id } });
     res.status(204).send();
   } catch (err) {
     next(err);
